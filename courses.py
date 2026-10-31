@@ -24,6 +24,7 @@ import shutil
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import config as cfgmod
 
@@ -35,10 +36,21 @@ ICS_ID = "ics"
 MYDOCS_ID = "mydocs"
 MYDOCS_TITLE = "我的资料"
 
+
+def can_update(course):
+    if course.get("id") == ICS_ID:
+        return True
+    source = course.get("source") or {}
+    url = str(source.get("url") or "")
+    if url.startswith("git@github.com:"):
+        return True
+    return urlsplit(url).hostname == "github.com"
+
 #: 首页占用统计按 mtime 缓存，免得每次回首页都全盘遍历一个几 GB 的仓库。
 _SIZE_CACHE = {}
 _SIZE_TTL = 60.0
 _SIZE_LOCK = threading.Lock()
+_SIZE_PENDING = set()
 
 
 def courses_root() -> str:
@@ -114,6 +126,25 @@ def forget_size(path: str):
         for key in [k for k in _SIZE_CACHE
                     if k == path or k.startswith(path + os.sep)]:
             _SIZE_CACHE.pop(key, None)
+
+
+def disk_size_async(path: str):
+    """首页立即返回已有统计，冷启动的目录遍历交给后台。"""
+    if not os.path.isdir(path):
+        return 0
+    key = os.path.abspath(path)
+    with _SIZE_LOCK:
+        hit = _SIZE_CACHE.get(key)
+        if key not in _SIZE_PENDING and (not hit or _now() - hit[1] >= _SIZE_TTL):
+            _SIZE_PENDING.add(key)
+            def work():
+                try:
+                    disk_size(key, cache=False)
+                finally:
+                    with _SIZE_LOCK:
+                        _SIZE_PENDING.discard(key)
+            threading.Thread(target=work, daemon=True, name="course-size").start()
+        return hit[2] if hit else None
 
 
 def remove_tree(path: str) -> bool:
@@ -504,16 +535,17 @@ class CourseRegistry:
             return None
         items = self.items(cid)
         pages = sum(int(it.get("page_count") or 0) for it in items)
-        size = disk_size(course_dir(cid))
+        size = disk_size_async(course_dir(cid))
         src = course.get("source") or {}
         source_size = 0
         if src.get("type") == "local" and src.get("path") and \
                 os.path.normpath(src["path"]) != os.path.normpath(course_dir(cid)):
-            source_size = disk_size(src["path"])
+            source_size = disk_size_async(src["path"])
         return {
             "id": cid, "title": course.get("title") or cid,
             "kind": course.get("kind") or "files",
             "source": src, "auto_update": bool(course.get("auto_update")),
+            "can_update": can_update(course),
             "update_minutes": course.get("update_minutes") or 0,
             "code_roots": course.get("code_roots") or [],
             "item_count": len(items), "page_count": pages,
@@ -527,7 +559,7 @@ class CourseRegistry:
     def cards(self):
         out = [c for c in (self.card(cid) for cid in self._ids()) if c]
         out.sort(key=lambda c: (0 if c["id"] == ICS_ID else 1,
-                                -((c.get("last") or {}).get("updated") or 0),
+                                c.get("created") or 0,
                                 c.get("title") or ""))
         return out
 
@@ -628,9 +660,14 @@ class CourseRegistry:
         rel = str(rel or "").replace("\\", "/").strip("/")
         if not rel:
             raise RuntimeError("缺少文件路径")
+        if ".." in rel.split("/") or os.path.splitdrive(rel)[0]:
+            raise RuntimeError("路径越界")
+        def inside(path, root):
+            path, root = os.path.realpath(path), os.path.realpath(root)
+            return os.path.commonpath([path, root]) == root and path != root
         for root in self.code_roots(cid):
             full = os.path.normpath(os.path.join(root, rel))
-            if full.startswith(os.path.normpath(root) + os.sep) and os.path.isfile(full):
+            if inside(full, root) and os.path.isfile(full):
                 return full, root
         # 允许用户直接传「根目录名/文件」这种相对 source 的路径
         course = self.load(cid) or {}
@@ -643,7 +680,7 @@ class CourseRegistry:
                     continue
                 if rel.startswith(prefix + "/"):
                     cand = os.path.join(base, rel)
-                    if os.path.isfile(cand):
+                    if inside(cand, root) and os.path.isfile(cand):
                         return os.path.normpath(cand), root
         # 旧索引里代码路径只带根目录名（如 lectures/1-intro/lecture.py），
         # 不带 source 相对前缀。这里兜底匹配一次，免得这些路径打不开。
@@ -651,7 +688,7 @@ class CourseRegistry:
             name = os.path.basename(root)
             if rel == name or rel.startswith(name + "/"):
                 cand = os.path.normpath(os.path.join(root, rel[len(name):].strip("/")))
-                if os.path.isfile(cand):
+                if inside(cand, root) and os.path.isfile(cand):
                     return cand, root
         raise RuntimeError("找不到这个代码文件")
 

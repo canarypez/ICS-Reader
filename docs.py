@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -875,7 +876,7 @@ class DocStore:
 
     # ---- 导入 ----
     def add(self, src: str, name: str = None, log=lambda s: None,
-            course_id: str = "", out_root: str = None):
+            course_id: str = "", out_root: str = None, replace_id: str = None):
         src = os.path.abspath(str(src or ""))
         if not src or not os.path.isfile(src):
             raise RuntimeError("找不到这个文件。")
@@ -884,11 +885,15 @@ class DocStore:
         if ext not in (".pdf", ".pptx", ".md"):
             raise RuntimeError("只支持 PDF、PPTX 和 Markdown 文件。")
 
-        doc_id = uuid.uuid4().hex[:12]
+        if replace_id and not DOC_ID_RE.fullmatch(replace_id):
+            raise RuntimeError("无效的资料 ID")
+        doc_id = replace_id or uuid.uuid4().hex[:12]
         root = out_root or self.write_root
         if not root:
             raise RuntimeError("没有可写入的资料目录")
-        base = os.path.join(root, doc_id)
+        os.makedirs(root, exist_ok=True)
+        target = os.path.join(root, doc_id)
+        base = tempfile.mkdtemp(prefix=".import-", dir=root)
         os.makedirs(os.path.join(base, "assets"), exist_ok=True)
         os.makedirs(os.path.join(base, "cache"), exist_ok=True)
         try:
@@ -950,6 +955,20 @@ class DocStore:
             }
             with open(os.path.join(base, "doc.json"), "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=1)
+            backup = target + ".previous"
+            if os.path.exists(backup):
+                raise RuntimeError("上次更新的备份仍在，请先检查：" + backup)
+            if os.path.exists(target):
+                os.replace(target, backup)
+            try:
+                os.replace(base, target)
+            except Exception:
+                if os.path.exists(backup):
+                    os.replace(backup, target)
+                raise
+            base = target
+            if os.path.exists(backup):
+                _remove_tree(backup)
             entry = self._load(base, doc_id)
             if entry:
                 self.lectures[doc_id] = entry

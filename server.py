@@ -23,6 +23,7 @@
   POST /api/history/delete   {lecture, id} -> 删掉一条对话
 """
 import json
+import hashlib
 import os
 import mimetypes
 import re
@@ -151,7 +152,7 @@ class App:
             return
         now = time.time()
         for card in self.registry.cards():
-            if card.get("kind") != "repo" or not card.get("auto_update"):
+            if not courses.can_update(card) or card.get("kind") != "repo" or not card.get("auto_update"):
                 continue
             mins = int(card.get("update_minutes") or 0)
             src = (card.get("source") or {}).get("path") or ""
@@ -212,6 +213,7 @@ class App:
             log(f"扫描仓库：{path}")
             info = courses.scan_repo(path)
             course["code_roots"] = info.get("code_roots") or []
+            course["with_decks"] = bool(with_decks)
             self.registry.save(cid, course)
             log(f"发现 {len(info['lectures'])} 个 lecture.py、"
                 f"{len(info['decks'])} 份 PDF/PPTX/MD、"
@@ -237,24 +239,7 @@ class App:
                             log(f"  {lec['name']} 成功")
                         else:
                             log(f"  {lec['name']} 失败：{detail[-400:]}")
-            # 静态资料：只加还没导入过的同名文件
-            existing = {(self.store.docs.get(d) or {}).get("name") or ""
-                        for d in self.store.docs.lectures}
-            added = 0
-            if with_decks:
-                for deck in info["decks"]:
-                    full = os.path.join(path, deck["path"])
-                    if deck["name"] in existing:
-                        log(f"跳过已导入的资料：{deck['name']}")
-                        continue
-                    try:
-                        log(f"导入资料 {deck['name']} ...")
-                        self.store.docs.add(
-                            full, deck["name"], log=log, course_id=cid,
-                            out_root=self.registry.items_root(cid))
-                        added += 1
-                    except Exception as e:
-                        log(f"  导入失败：{e}")
+            added = self._sync_repo_documents(course, path, info, log) if with_decks else 0
             self.store.reload()
             self.index.rebuild(cid, self.store, log)
             log(f"完成：渲染 {rendered} 讲，导入 {added} 份资料")
@@ -263,7 +248,42 @@ class App:
 
         return self.course_job.start(work, name="course-import")
 
+    def _sync_repo_documents(self, course, path, info, log):
+        """按课程和来源路径同步；更新保留资料 ID，解析失败保留旧版本。"""
+        cid = course["id"]
+        manifest = course.setdefault("repo_documents", {})
+        changed = 0
+        legacy = {}
+        for entry in self.store.docs.lectures.values():
+            if entry.get("course_id") == cid:
+                legacy.setdefault(entry.get("name"), []).append(entry["id"])
+        names = [deck["name"] for deck in info["decks"]]
+        for deck in info["decks"]:
+            rel = deck["path"].replace("\\", "/")
+            full = os.path.join(path, deck["path"])
+            with open(full, "rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            previous = manifest.get(rel) or {}
+            doc_id = previous.get("id")
+            # 旧版没有来源清单。仅在本课程和本次扫描中名称都唯一时接管旧资料。
+            matches = legacy.get(deck["name"], [])
+            if not doc_id and len(matches) == 1 and names.count(deck["name"]) == 1:
+                if matches[0] not in {item.get("id") for item in manifest.values()}:
+                    doc_id = matches[0]
+            if doc_id and self.store.docs.get(doc_id) and previous.get("sha256") == digest:
+                continue
+            log(f"同步资料 {rel} ...")
+            result = self.store.docs.add(
+                full, deck["name"], log=log, course_id=cid,
+                out_root=self.registry.items_root(cid), replace_id=doc_id)
+            manifest[rel] = {"id": result["id"], "sha256": digest}
+            self.registry.save(cid, course)
+            changed += 1
+        return changed
+
     def start_course_update(self, cid):
+        if not courses.can_update(self.registry.load(cid) or {}):
+            raise RuntimeError("只有 ICS 或 GitHub 导入的课程支持更新")
         self._auto_last[cid] = time.time()   # 手动更新也算一次，别马上又自动跑
 
         def work(log):
@@ -279,9 +299,15 @@ class App:
             path = self.registry.source_path(course) or ""
             if os.path.isdir(os.path.join(path, ".git")):
                 sync.pull(path, log)
+            info = courses.scan_repo(path)
+            course["code_roots"] = info.get("code_roots") or []
+            self.registry.save(cid, course)
+            if course.get("with_decks", True):
+                self._sync_repo_documents(course, path, info, log)
             kit = sync.find_lecturekit_root(path) if path else None
             root = self.registry.render_root(cid)
-            if kit and os.path.isdir(root):
+            if kit:
+                os.makedirs(root, exist_ok=True)
                 python = (self.config.get("python") or "python").strip()
                 info = courses.scan_repo(path)
                 for lec in info["lectures"]:

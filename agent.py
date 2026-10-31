@@ -39,7 +39,7 @@ DEFAULT_SYSTEM = (
 #: 用户自己上传资料（PDF / PPTX）时用的 system prompt。和 ICS 助教分开：资料不一定是
 #: 计算机课，而且扫描件常常抽不出文字，得允许模型结合图片/前后页来推断。
 DOC_SYSTEM = (
-    "你是一个善于读讲义的学习助手，正在陪学生读他自己上传的课程资料（PDF 或幻灯片）。\n"
+    "你是一个善于读讲义的学习助手，正在陪学生阅读课程资料（讲义、PDF、幻灯片或 Markdown）。\n"
     "下面会给你一段资料上下文：学生「正在看的那一页」的全文、它前后的页、"
     "这份资料各页的标题和页码，以及按问题关键词在这份资料里检索到的相关页。\n"
     "要求：\n"
@@ -544,7 +544,7 @@ def build_context(store: CourseStore, lid, pid, question, max_retrieve,
     # ---- 课程地图 / 大纲：永远保留，但也要收着点
     if cid == "ics":
         parts.append((1, _clip("【整门课全貌】\n" + store.course_map_text(
-            kind="ics", course_id=cid), 5000)))
+            course_id=cid), 5000)))
     else:
         parts.append((1, _clip("【本课程结构】\n" + store.course_map_text(
             course_id=cid), 4000)))
@@ -577,14 +577,13 @@ def build_context(store: CourseStore, lid, pid, question, max_retrieve,
     if lec:
         if route == "course":
             rel = store.retrieve(question, boost_lid=lid, exclude=(lid, pid),
-                                 k=max(2, max_retrieve), course_id=cid,
-                                 kind=lec.get("kind"))
+                                 k=max(2, max_retrieve), course_id=cid)
         elif lec.get("kind") == "doc":
             rel = store.retrieve(question, boost_lid=lid, exclude=(lid, pid),
                                  k=min(2, max_retrieve), lid_filter=lid)
         else:
             rel = store.retrieve(question, boost_lid=lid, exclude=(lid, pid),
-                                 k=min(2, max_retrieve), course_id=cid, kind="ics")
+                                 k=min(2, max_retrieve), course_id=cid)
         if rel:
             lines = ["【按问题检索到的相关页】"]
             for _s, rlid, rpid, rtitle in rel:
@@ -676,8 +675,8 @@ def build_messages(config: dict, store: CourseStore, lid, pid, question, history
                         int(config.get("max_retrieve", 4)),
                         course_id=course_id, route=route, code=code, config=config)
     lec = store.lectures.get(lid)
-    if lec and lec.get("kind") == "doc":
-        # 自定义 system prompt 是给 ICS 助教调口味用的；资料不一定是 ICS，别硬套。
+    cid = course_id or (lec or {}).get("course_id") or "ics"
+    if cid != "ics" or (lec and lec.get("kind") == "doc"):
         system = DOC_SYSTEM
     else:
         system = config.get("system_prompt") or DEFAULT_SYSTEM
